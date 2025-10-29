@@ -17,7 +17,7 @@ body {
     position: absolute;
     top: 0;
     left: 0;
-    background-image: url('./pinao.jpeg');
+    background-image: url('./pinao.jpeg'), url('./assets/pinao.jpeg');
     background-size: cover;
     background-position: center;
     height: 100%;

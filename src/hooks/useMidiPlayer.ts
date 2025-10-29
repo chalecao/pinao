@@ -20,16 +20,13 @@ export const useMidiPlayer = (
 
   const notesRef = useRef<MidiNote[]>([]);
   const playbackRef = useRef<{
-    startTime: number;
+    scheduledEventIds: string[];
     pauseTime: number;
-    intervalId: number | null;
-    scheduledNotes: number[];
   }>({
-    startTime: 0,
+    scheduledEventIds: [],
     pauseTime: 0,
-    intervalId: null,
-    scheduledNotes: [],
   });
+  const transportUpdateIntervalRef = useRef<number | null>(null);
 
   const loadMidi = (midiData: Midi) => {
     setMidi(midiData);
@@ -54,82 +51,115 @@ export const useMidiPlayer = (
       setDuration(lastNote.time + lastNote.duration);
     }
 
-    setCurrentTime(0);
-    setIsPlaying(false);
+    // 停止当前播放并重置状态
+    stop();
   };
 
-  const scheduleNotes = (startTime: number) => {
-    const now = Tone.now();
-    const currentPlaybackTime = startTime;
-
+  const scheduleNotes = () => {
+    const scheduledIds: string[] = [];
+    const currentOffset = playbackRef.current.pauseTime;
+    
     notesRef.current.forEach((note) => {
-      if (note.time >= currentPlaybackTime && note.time < currentPlaybackTime + 1) {
-        const delay = note.time - currentPlaybackTime;
-
-        const timeoutId = window.setTimeout(() => {
+      // 只调度尚未播放的音符
+      if (note.time >= currentOffset) {
+        // 计算相对于当前位置的时间偏移
+        const noteOnTime = note.time - currentOffset;
+        const noteOffTime = noteOnTime + note.duration;
+        
+        // 使用秒数作为时间单位，Tone.js可以接受数字格式的秒数
+        const noteOnId = Tone.Transport.schedule(() => {
           onNotePlay(note.midi, note.velocity);
-
-          const releaseTimeoutId = window.setTimeout(() => {
-            onNoteStop(note.midi);
-          }, note.duration * 1000);
-
-          playbackRef.current.scheduledNotes.push(releaseTimeoutId);
-        }, delay * 1000);
-
-        playbackRef.current.scheduledNotes.push(timeoutId);
+        }, noteOnTime);
+        
+        const noteOffId = Tone.Transport.schedule(() => {
+          onNoteStop(note.midi);
+        }, noteOffTime);
+        
+        scheduledIds.push(noteOnId, noteOffId);
       }
     });
+    
+    playbackRef.current.scheduledEventIds = scheduledIds;
   };
 
-  const play = () => {
+  const clearScheduledEvents = () => {
+    playbackRef.current.scheduledEventIds.forEach(id => {
+      Tone.Transport.clear(id);
+    });
+    playbackRef.current.scheduledEventIds = [];
+  };
+
+  const play = async () => {
     if (notesRef.current.length === 0) return;
-
-    setIsPlaying(true);
-    const startTime = playbackRef.current.pauseTime || 0;
-    playbackRef.current.startTime = Date.now() - startTime * 1000;
-
-    scheduleNotes(startTime);
-
-    const intervalId = window.setInterval(() => {
-      const elapsed = (Date.now() - playbackRef.current.startTime) / 1000;
-      setCurrentTime(elapsed);
-
-      scheduleNotes(elapsed);
-
-      if (elapsed >= duration) {
-        stop();
-      }
-    }, 100);
-
-    playbackRef.current.intervalId = intervalId;
+    
+    try {
+      // 确保音频上下文已启动
+      await Tone.start();
+      
+      setIsPlaying(true);
+      
+      // 调度所有音符
+      scheduleNotes();
+      
+      // 启动Transport，不需要设置第二个参数，因为我们在scheduleNotes中已经计算了偏移
+      Tone.Transport.start();
+      
+      // 设置更新currentTime的定时器
+      transportUpdateIntervalRef.current = window.setInterval(() => {
+        // 计算实际播放时间（包括暂停偏移）
+        const actualTime = playbackRef.current.pauseTime + Tone.Transport.seconds;
+        setCurrentTime(actualTime);
+        
+        // 检查是否播放完成
+        if (actualTime >= duration) {
+          stop();
+        }
+      }, 100);
+    } catch (error) {
+      console.error('Error starting playback:', error);
+      setIsPlaying(false);
+    }
   };
 
   const pause = () => {
     setIsPlaying(false);
-    playbackRef.current.pauseTime = (Date.now() - playbackRef.current.startTime) / 1000;
-
-    if (playbackRef.current.intervalId) {
-      clearInterval(playbackRef.current.intervalId);
-      playbackRef.current.intervalId = null;
+    
+    // 保存累计播放时间（暂停位置+已播放的秒数）
+    playbackRef.current.pauseTime += Tone.Transport.seconds;
+    
+    // 停止Transport并重置其内部秒数
+    Tone.Transport.stop();
+    Tone.Transport.seconds = 0;
+    
+    // 清除已调度的事件
+    clearScheduledEvents();
+    
+    // 清除更新定时器
+    if (transportUpdateIntervalRef.current) {
+      clearInterval(transportUpdateIntervalRef.current);
+      transportUpdateIntervalRef.current = null;
     }
-
-    playbackRef.current.scheduledNotes.forEach((id) => clearTimeout(id));
-    playbackRef.current.scheduledNotes = [];
   };
 
   const stop = () => {
     setIsPlaying(false);
     setCurrentTime(0);
+    
+    // 停止Transport并重置内部状态
+    Tone.Transport.stop();
+    Tone.Transport.seconds = 0;
+    
+    // 重置暂停位置
     playbackRef.current.pauseTime = 0;
-    playbackRef.current.startTime = 0;
-
-    if (playbackRef.current.intervalId) {
-      clearInterval(playbackRef.current.intervalId);
-      playbackRef.current.intervalId = null;
+    
+    // 清除已调度的事件
+    clearScheduledEvents();
+    
+    // 清除更新定时器
+    if (transportUpdateIntervalRef.current) {
+      clearInterval(transportUpdateIntervalRef.current);
+      transportUpdateIntervalRef.current = null;
     }
-
-    playbackRef.current.scheduledNotes.forEach((id) => clearTimeout(id));
-    playbackRef.current.scheduledNotes = [];
   };
 
   const togglePlayPause = () => {
@@ -142,10 +172,12 @@ export const useMidiPlayer = (
 
   useEffect(() => {
     return () => {
-      if (playbackRef.current.intervalId) {
-        clearInterval(playbackRef.current.intervalId);
+      // 组件卸载时清理所有资源
+      Tone.Transport.stop();
+      clearScheduledEvents();
+      if (transportUpdateIntervalRef.current) {
+        clearInterval(transportUpdateIntervalRef.current);
       }
-      playbackRef.current.scheduledNotes.forEach((id) => clearTimeout(id));
     };
   }, []);
 
